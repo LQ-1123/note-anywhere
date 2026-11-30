@@ -58,8 +58,6 @@ const DEFAULT_SETTINGS = {
   lineNumbers: true,
   indentDots: true,
   alwaysOnTop: true,
-  reviewMode: 'daily', // off | daily | always
-  reviewMinDays: 7, // 回顾门槛：多少天前的笔记才参与回顾
 };
 const settings = {};
 for (const k of Object.keys(DEFAULT_SETTINGS)) {
@@ -78,26 +76,65 @@ function ensureNotesDir() {
   fs.mkdirSync(NOTES_DIR, { recursive: true });
 }
 
-// 渲染层传来的文件路径必须是笔记目录根层下的 .md，防止路径穿越
-function safePagePath(p) {
+function safeFolderPath(p) {
   if (typeof p !== 'string') return null;
-  const root = NOTES_DIR + path.sep;
-  const resolved = path.resolve(p);
-  if (!resolved.toLowerCase().startsWith(root.toLowerCase())) return null;
-  if (!resolved.toLowerCase().endsWith('.md')) return null;
-  if (resolved.slice(root.length).toLowerCase().includes(path.sep)) return null;
-  return resolved;
+  const folder = path.resolve(p);
+  const relative = path.relative(NOTES_DIR, folder);
+  if (path.isAbsolute(relative) || relative === '..' || relative.startsWith('..' + path.sep)) return null;
+  const parts = relative ? relative.split(path.sep) : [];
+  if (parts[0]?.toLowerCase() === 'assets') return null;
+  let dir = NOTES_DIR;
+  try {
+    for (const part of parts) {
+      dir = path.join(dir, part);
+      const stat = fs.lstatSync(dir);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
+    }
+    return fs.statSync(dir).isDirectory() ? dir : null;
+  } catch {
+    return null;
+  }
+}
+
+function safePagePath(p) {
+  if (typeof p !== 'string' || path.extname(p).toLowerCase() !== '.md') return null;
+  const folder = safeFolderPath(path.dirname(p));
+  if (!folder) return null;
+  const file = path.join(folder, path.basename(p));
+  try {
+    return fs.lstatSync(file).isFile() ? file : null;
+  } catch {
+    return null;
+  }
+}
+
+function walkNotes(dir, visit, root = true) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const file = path.join(dir, entry.name);
+    if (entry.isDirectory() && !(root && entry.name.toLowerCase() === 'assets')) {
+      visit(file, entry);
+      walkNotes(file, visit, false);
+    } else if (entry.isFile() && path.extname(entry.name).toLowerCase() === '.md') {
+      visit(file, entry);
+    }
+  }
 }
 
 // ---------- 笔记文件 ----------
 
-function newFilePath() {
+function newFilePath(folder) {
   const d = new Date();
   const p = (n) => String(n).padStart(2, '0');
   const base = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}_${p(d.getHours())}-${p(d.getMinutes())}-${p(d.getSeconds())}`;
-  let f = path.join(NOTES_DIR, `${base}.md`);
+  let f = path.join(folder, `${base}.md`);
   let i = 2;
-  while (fs.existsSync(f)) f = path.join(NOTES_DIR, `${base}-${i++}.md`);
+  while (fs.existsSync(f)) f = path.join(folder, `${base}-${i++}.md`);
   return f;
 }
 
@@ -126,25 +163,29 @@ function pageTitle(filePath) {
 function listPages() {
   ensureNotesDir();
   const st = loadState();
-  let entries = [];
-  try {
-    entries = fs.readdirSync(NOTES_DIR, { withFileTypes: true });
-  } catch {}
-  const pages = entries
-    .filter((d) => d.isFile() && d.name.toLowerCase().endsWith('.md'))
-    .map((d) => {
-      const p = path.join(NOTES_DIR, d.name);
-      let mtime = 0;
-      try { mtime = fs.statSync(p).mtimeMs; } catch {}
-      return {
-        path: p,
-        title: pageTitle(p) || d.name.replace(/\.md$/i, ''),
-        mtime,
-        tags: tagsOfFile(p).slice(0, 3), // 侧栏每行显示用，太多会挤掉标题
-      };
-    })
-    .sort((a, b) => b.mtime - a.mtime);
-  return { pages, current: st.file || null };
+  const pages = [];
+  const folders = [];
+  walkNotes(NOTES_DIR, (file, entry) => {
+    const parent = path.dirname(file);
+    if (entry.isDirectory()) {
+      folders.push({ path: file, parent, name: entry.name });
+      return;
+    }
+    try {
+      const stat = fs.statSync(file);
+      pages.push({
+        path: file,
+        folder: parent,
+        title: pageTitle(file) || path.parse(file).name,
+        mtime: stat.mtimeMs,
+        created: stat.birthtimeMs,
+        tags: tagsOfFile(file).slice(0, 3),
+      });
+    } catch {}
+  });
+  pages.sort((a, b) => b.created - a.created || b.path.localeCompare(a.path));
+  folders.sort((a, b) => a.name.localeCompare(b.name));
+  return { pages, folders, root: NOTES_DIR, current: st.file || null };
 }
 
 // 保存当前页：空内容则回收文件并清掉指向，非空则落盘并记住该页光标
@@ -153,15 +194,17 @@ function writeCurrentPage(text, caret) {
   if (!String(text || '').trim()) {
     // 只有「这一页确实载入过」时，编辑器为空才说明用户把它清空了。
     // 没载入过（刚启动还没 restore 就 flush）时编辑器本来就是空的，此时绝不能删文件。
-    if (st.file && st.file === loadedFile && fs.existsSync(st.file)) {
+    if (st.file && st.file === loadedFile && safePagePath(st.file)) {
       void trashFile(st.file);
       saveState({ ...st, file: null, caret: 0 });
     }
     return;
   }
   ensureNotesDir();
-  const file = st.file || newFilePath();
-  fs.writeFileSync(file, String(text), 'utf8');
+  const file = (st.file && safePagePath(st.file)) || newFilePath(safeFolderPath(st.draftFolder) || NOTES_DIR);
+  if (!fs.existsSync(file) || fs.readFileSync(file, 'utf8') !== text) {
+    fs.writeFileSync(file, String(text), 'utf8');
+  }
   const carets = { ...(st.carets || {}), [file]: Math.max(0, caret | 0) };
   saveState({ ...st, file, caret: Math.max(0, caret | 0), carets });
 }
@@ -209,17 +252,7 @@ function createWindow() {
     console.log('[win-visibility] send', visible);
     win.webContents.send('win-visibility', visible);
   };
-  // 每日回顾：呼出时按当前设置推一条旧笔记（没有可回顾的内容时不消耗当天名额）
-  const sendReview = () => {
-    const note = maybeAutoReview();
-    if (!note) return;
-    const send = () => win.webContents.send('review', note);
-    pageReady ? send() : win.webContents.once('did-finish-load', send);
-  };
-  win.on('show', () => {
-    sendVis();
-    sendReview();
-  });
+  win.on('show', sendVis);
   win.on('hide', sendVis);
   win.webContents.on('did-finish-load', () => {
     pageReady = true;
@@ -248,9 +281,9 @@ async function flushEditor() {
   } catch {}
 }
 
-function sendRestore(text, caret, file) {
+function sendRestore(text, caret, file, draftFolder = null) {
   loadedFile = file || null; // 记住渲染层即将持有哪一页
-  const send = () => win.webContents.send('restore', { text, caret, file });
+  const send = () => win.webContents.send('restore', { text, caret, file, draftFolder });
   pageReady ? send() : win.webContents.once('did-finish-load', send);
 }
 
@@ -270,10 +303,10 @@ function restoreCurrent() {
   const st = loadState();
   let text = '';
   let caret = st.caret || 0;
-  if (st.file && fs.existsSync(st.file)) {
+  if (st.file && safePagePath(st.file)) {
     try { text = fs.readFileSync(st.file, 'utf8'); } catch {}
   }
-  sendRestore(text, caret, st.file || null);
+  sendRestore(text, caret, safePagePath(st.file));
 }
 
 function showOnly() {
@@ -309,11 +342,12 @@ function toggleWindow() {
   }
 }
 
-async function newPage() {
+async function newPage(folder) {
   await flushEditor(); // 先保存旧页
   const st = loadState();
-  saveState({ ...st, file: null, caret: 0 });
-  sendRestore('', 0, null);
+  const draftFolder = safeFolderPath(folder);
+  saveState({ ...st, file: null, caret: 0, draftFolder });
+  sendRestore('', 0, null, draftFolder || '');
 }
 
 // 侧栏点击切换文档：先保存当前页，再恢复目标页（含该页上次光标位置）
@@ -566,20 +600,6 @@ ipcMain.handle('set-setting', (_e, { key, value }) => {
       win.webContents.send('settings-changed', settings);
       return { ok: true };
     }
-    case 'reviewMode': {
-      if (!['off', 'daily', 'always'].includes(value)) return { ok: false };
-      settings.reviewMode = value;
-      persistConfig();
-      win.webContents.send('settings-changed', settings);
-      return { ok: true };
-    }
-    case 'reviewMinDays': {
-      if (!REVIEW_MIN_DAYS_CHOICES.includes(value)) return { ok: false };
-      settings.reviewMinDays = value;
-      persistConfig();
-      win.webContents.send('settings-changed', settings);
-      return { ok: true };
-    }
     default:
       return { ok: false };
   }
@@ -715,13 +735,53 @@ ipcMain.handle('save-clipboard-image', async () => {
 });
 
 ipcMain.handle('list-pages', () => listPages());
-ipcMain.on('save', (_e, { text, caret }) => writeCurrentPage(text, caret));
-ipcMain.on('hide', () => hideWindow());
-ipcMain.on('new-page', async () => {
-  if (!win.isVisible()) showOnly();
-  await newPage();
+ipcMain.handle('create-folder', (_e, { parent, name }) => {
+  const dir = safeFolderPath(parent);
+  name = name.trim();
+  if (!dir || !name || /[<>:"/\\|?*\x00-\x1f]|\.$/u.test(name)
+      || /^assets$/iu.test(name) || /^(?:con|prn|aux|nul|(?:com|lpt)[1-9¹²³])$/iu.test(name.split('.')[0].trimEnd())) {
+    throw new Error('文件夹名称无效或已保留');
+  }
+  const folder = path.join(dir, name);
+  fs.mkdirSync(folder);
+  return { path: folder };
 });
-ipcMain.on('open-page', async (_e, p) => {
+ipcMain.handle('move-page', async (_e, { path: source, folder }) => {
+  await flushEditor();
+  const file = safePagePath(source);
+  const dir = safeFolderPath(folder);
+  if (!file || !dir) throw new Error('找不到文档或目标文件夹');
+  const target = path.join(dir, path.basename(file));
+  if (file === target) return { path: file };
+  fs.linkSync(file, target);
+  try {
+    fs.unlinkSync(file);
+  } catch (error) {
+    fs.unlinkSync(target);
+    throw error;
+  }
+  const st = loadState();
+  if (st.file === file) st.file = target;
+  if (loadedFile === file) loadedFile = target;
+  if (st.carets && Object.hasOwn(st.carets, file)) {
+    st.carets[target] = st.carets[file];
+    delete st.carets[file];
+  }
+  saveState(st);
+  return { path: target };
+});
+ipcMain.handle('read-split-page', (_e, p) => {
+  const file = safePagePath(p);
+  if (!file) throw new Error('找不到文档');
+  return fs.readFileSync(file, 'utf8');
+});
+ipcMain.handle('save', (_e, { text, caret }) => writeCurrentPage(text, caret));
+ipcMain.on('hide', () => hideWindow());
+ipcMain.handle('new-page', async (_e, folder) => {
+  if (!win.isVisible()) showOnly();
+  await newPage(folder);
+});
+ipcMain.handle('open-page', async (_e, p) => {
   if (!win.isVisible()) showOnly();
   await openPage(p);
 });
@@ -744,28 +804,20 @@ ipcMain.handle('delete-page', async (_e, p) => {
 
 // ---------- 全文搜索 / 标签 ----------
 
-// 笔记都是根目录下的小 md，直接读盘扫，不建索引（几百个文件毫秒级）
 function eachNote(fn) {
   ensureNotesDir();
-  let entries = [];
-  try {
-    entries = fs.readdirSync(NOTES_DIR, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const d of entries) {
-    if (!d.isFile() || !d.name.toLowerCase().endsWith('.md')) continue;
-    const file = path.join(NOTES_DIR, d.name);
-    let text = '';
-    let mtime = 0;
+  walkNotes(NOTES_DIR, (file, entry) => {
+    if (!entry.isFile()) return;
+    let text;
+    let mtime;
     try {
       text = fs.readFileSync(file, 'utf8');
       mtime = fs.statSync(file).mtimeMs;
     } catch {
-      continue;
+      return;
     }
     fn(file, text, mtime);
-  }
+  });
 }
 
 const MAX_HITS_PER_NOTE = 4;
@@ -860,163 +912,5 @@ ipcMain.handle('open-page-at', async (_e, payload) => {
   const carets = { ...(st.carets || {}), [file]: caret };
   saveState({ ...st, file, caret, carets });
   sendRestore(text, caret, file);
-  return { ok: true };
-});
-
-// ---------- 每日回顾 ----------
-//
-// 关键资产：文件名就是创建时间（YYYY-MM-DD_HH-mm-ss.md），所以按「几年前的今天」筛选
-// 完全不用读全文、不建索引、不联网。回看历史笔记必须按创建日期而不是 mtime——
-// 改一下去年的笔记 mtime 就变新了，用它筛会让旧笔记"变年轻"。
-
-// 回顾门槛（多少天前的笔记才参与回顾）由设置决定，这里只列候选档位
-const REVIEW_MIN_DAYS_CHOICES = [1, 3, 7, 14, 30];
-const REVIEW_COOLDOWN_DAYS = 30; // 刚回顾过的先放一放
-// 凌晨 4 点前算前一天：速记用户常熬夜，半夜写的笔记不该立刻被踢出回顾池
-const REVIEW_DAY_CUTOFF_HOUR = 4;
-
-const loadReviews = () => readJson(userDataFile('reviews.json'), { notes: {}, lastShown: '' });
-const saveReviews = (r) => writeJson(userDataFile('reviews.json'), r);
-
-function noteCreatedAt(name) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})_(\d{2})-(\d{2})-(\d{2})/.exec(name);
-  if (!m) return null;
-  const d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]);
-  return Number.isNaN(d.getTime()) ? null : d;
-}
-
-const dayStart = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate());
-const dayKey = (d) =>
-  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-
-function logicalToday(now) {
-  const d = new Date(now);
-  if (d.getHours() < REVIEW_DAY_CUTOFF_HOUR) d.setDate(d.getDate() - 1);
-  return dayStart(d);
-}
-
-const monthDistance = (from, to) =>
-  (to.getFullYear() - from.getFullYear()) * 12 + (to.getMonth() - from.getMonth());
-
-function reviewAgeLabel(created, today, ageDays) {
-  const sameDay = created.getMonth() === today.getMonth() && created.getDate() === today.getDate();
-  const years = today.getFullYear() - created.getFullYear();
-  if (sameDay && years >= 1) return years + ' 年前的今天';
-  const months = monthDistance(created, today);
-  if (sameDay && months >= 3 && months % 3 === 0) return months + ' 个月前的今天';
-  if (ageDays < 30) return ageDays + ' 天前';
-  if (months < 12) return months + ' 个月前';
-  return years + ' 年前';
-}
-
-// 回顾卡片里的摘要是纯文本：Markdown 渲染是挂在 CodeMirror decoration 上的，
-// 脱离编辑器复用不了，所以这里只剥掉常见记号，不重造一套渲染器。
-function reviewExcerpt(text) {
-  const lines = String(text || '').split('\n');
-  const body = [];
-  let len = 0;
-  for (const raw of lines.slice(1)) {
-    if (/^\s*```/.test(raw)) continue;
-    const line = raw
-      .replace(/^\s{0,3}#{1,6}\s*/, '')
-      .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
-      .replace(/\[([^\]]*)\]\([^)]*\)/g, '$1')
-      .replace(/[*_`>]/g, '')
-      .trim();
-    if (!line) continue;
-    body.push(line);
-    len += line.length;
-    if (len > 220) break;
-  }
-  const out = body.join('\n').trim();
-  if (out) return out.slice(0, 260);
-  return lines[0].replace(/^#{1,6}\s*/, '').trim().slice(0, 80);
-}
-
-function pickReviewNote(exclude, nowMs) {
-  const now = new Date(nowMs || Date.now());
-  const today = logicalToday(now);
-  const reviews = loadReviews();
-  const excluded = new Set((Array.isArray(exclude) ? exclude : []).map((f) => path.basename(String(f))));
-  const minDays = REVIEW_MIN_DAYS_CHOICES.includes(settings.reviewMinDays)
-    ? settings.reviewMinDays
-    : DEFAULT_SETTINGS.reviewMinDays;
-  const pool = [];
-  eachNote((file, text) => {
-    const created = noteCreatedAt(path.basename(file));
-    if (!created) return;
-    const ageDays = Math.round((today - dayStart(created)) / 86400000);
-    if (ageDays < minDays) return;
-    pool.push({ file, text, created, ageDays });
-  });
-  if (!pool.length) return null;
-
-  // 分档：往年同月同日 > 3/6/9 个月前的今天 > 很久没回顾的 > 全部
-  const sameDayPast = pool.filter(
-    (n) => n.created.getMonth() === today.getMonth() && n.created.getDate() === today.getDate() && n.created.getFullYear() < today.getFullYear()
-  );
-  const quarterPast = pool.filter((n) => {
-    const m = monthDistance(n.created, today);
-    return n.created.getDate() === today.getDate() && m >= 3 && m % 3 === 0 && n.created.getFullYear() === today.getFullYear();
-  });
-  const notRecent = pool.filter((n) => {
-    const at = reviews.notes[path.basename(n.file)] || 0;
-    return !at || now.getTime() - at > REVIEW_COOLDOWN_DAYS * 86400000;
-  });
-  // 按档位顺序取：同档内以"今天是第几天"为随机起点（一天内结果稳定）；
-  // 档内被 exclude 光了（点「换一条」点到底）要落到下一档，而不是直接返回空。
-  const seed = Math.floor(today.getTime() / 86400000);
-  const pickFrom = (list) => {
-    if (!list.length) return null;
-    const start = seed % list.length;
-    for (let i = 0; i < list.length; i++) {
-      const cand = list[(start + i) % list.length];
-      if (!excluded.has(path.basename(cand.file))) return cand;
-    }
-    return null;
-  };
-  let pick = null;
-  for (const list of [sameDayPast, quarterPast, notRecent, pool]) {
-    pick = pickFrom(list);
-    if (pick) break;
-  }
-  if (!pick) return null;
-  return {
-    file: pick.file,
-    title: pageTitle(pick.file) || path.basename(pick.file, '.md'),
-    excerpt: reviewExcerpt(pick.text),
-    label: reviewAgeLabel(pick.created, today, pick.ageDays),
-    ageDays: pick.ageDays,
-    created: pick.created.getTime(),
-    date: dayKey(pick.created),
-  };
-}
-
-// 每天只自动推一次；没有可回顾的内容时不消耗当天名额
-function maybeAutoReview() {
-  if (settings.reviewMode === 'off') return null;
-  const today = logicalToday(new Date());
-  const reviews = loadReviews();
-  if (settings.reviewMode === 'daily' && reviews.lastShown === dayKey(today)) return null;
-  const note = pickReviewNote([]);
-  if (!note) return null;
-  reviews.lastShown = dayKey(today);
-  reviews.notes[path.basename(note.file)] = Date.now();
-  saveReviews(reviews);
-  return note;
-}
-
-ipcMain.handle('review-note', (_e, payload) => ({
-  ok: true,
-  note: pickReviewNote((payload && payload.exclude) || []),
-}));
-
-ipcMain.handle('review-dismiss', (_e, payload) => {
-  const file = safePagePath(payload && payload.path);
-  if (file) {
-    const reviews = loadReviews();
-    reviews.notes[path.basename(file)] = Date.now();
-    saveReviews(reviews);
-  }
   return { ok: true };
 });

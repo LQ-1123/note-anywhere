@@ -1,7 +1,6 @@
 // 所有 #[tauri::command]：对应 Electron 版 preload.js 暴露的 window.bridge 命令面。
 
 use crate::notes::{self, safe_page_path};
-use crate::review;
 use crate::search;
 use crate::state::AppState;
 use crate::window;
@@ -115,22 +114,6 @@ pub fn set_setting(
             state.store.lock().unwrap().settings.insert(key.clone(), json!(on));
             state.store.lock().unwrap().save_config();
         }
-        "reviewMode" => {
-            let v = value.as_str().unwrap_or("daily").to_string();
-            if !["off", "daily", "always"].contains(&v.as_str()) {
-                return json!({ "ok": false });
-            }
-            state.store.lock().unwrap().settings.insert("reviewMode".into(), json!(v));
-            state.store.lock().unwrap().save_config();
-        }
-        "reviewMinDays" => {
-            let n = value.as_i64().unwrap_or(7);
-            if !review::REVIEW_MIN_DAYS_CHOICES.contains(&n) {
-                return json!({ "ok": false });
-            }
-            state.store.lock().unwrap().settings.insert("reviewMinDays".into(), json!(n));
-            state.store.lock().unwrap().save_config();
-        }
         _ => return json!({ "ok": false }),
     }
     // 与 Electron 版一致：设置变化后整体推一份给渲染层
@@ -158,16 +141,56 @@ pub fn list_tags(state: State<'_, AppState>) -> Value {
 }
 
 #[tauri::command]
-pub fn review_note(state: State<'_, AppState>, exclude: Option<Vec<String>>) -> Value {
+pub fn create_folder(state: State<'_, AppState>, parent: String, name: String) -> Result<Value, String> {
     let store = state.store.lock().unwrap();
-    let note = review::pick_review_note(&store, &exclude.unwrap_or_default());
-    json!({ "ok": true, "note": note })
+    let parent = notes::safe_folder_path(&store, &parent).ok_or("找不到目标文件夹")?;
+    let name = name.trim();
+    if !notes::valid_folder_name(name) {
+        return Err("文件夹名称无效或已保留".into());
+    }
+    let folder = parent.join(name);
+    std::fs::create_dir(&folder).map_err(|e| format!("无法创建文件夹：{e}"))?;
+    Ok(json!({ "path": folder }))
 }
 
 #[tauri::command]
-pub fn review_dismiss(state: State<'_, AppState>, path: String) {
+pub fn move_page(state: State<'_, AppState>, path: String, folder: String) -> Result<Value, String> {
     let store = state.store.lock().unwrap();
-    review::dismiss_review(&store, &path);
+    let source = safe_page_path(&store, &path).ok_or("找不到文档")?;
+    let folder = notes::safe_folder_path(&store, &folder).ok_or("找不到目标文件夹")?;
+    let target = folder.join(source.file_name().ok_or("找不到文档名称")?);
+    if source == target {
+        return Ok(json!({ "path": target }));
+    }
+    // hard_link 在目标已存在时失败，避免覆盖另一篇笔记。
+    std::fs::hard_link(&source, &target).map_err(|e| format!("无法移动文档：{e}"))?;
+    if let Err(e) = std::fs::remove_file(&source) {
+        let _ = std::fs::remove_file(&target);
+        return Err(format!("无法移动文档：{e}"));
+    }
+    let mut st = store.load_state();
+    let mut loaded = state.loaded_file.lock().unwrap();
+    let target_path = target.to_string_lossy();
+    if st["file"].as_str() == Some(&path) {
+        notes::set_key(&mut st, "file", json!(target_path));
+    }
+    if loaded.as_deref() == Some(&path) {
+        *loaded = Some(target_path.to_string());
+    }
+    if let Some(carets) = st["carets"].as_object_mut() {
+        if let Some(caret) = carets.remove(&path) {
+            carets.insert(target_path.to_string(), caret);
+        }
+    }
+    store.save_state(&st);
+    Ok(json!({ "path": target }))
+}
+
+#[tauri::command]
+pub fn read_split_page(state: State<'_, AppState>, path: String) -> Result<String, String> {
+    let store = state.store.lock().unwrap();
+    let path = safe_page_path(&store, &path).ok_or("找不到文档")?;
+    std::fs::read_to_string(path).map_err(|e| format!("无法打开文档：{e}"))
 }
 
 #[tauri::command]
@@ -195,12 +218,12 @@ pub fn open_page(app: AppHandle, state: State<'_, AppState>, path: String) -> Va
         .and_then(|c| c.get(file.to_string_lossy().to_string()))
         .and_then(|v| v.as_i64())
         .unwrap_or(text.len() as i64);
-    let caret = remembered.clamp(0, text.chars().count() as i64);
+    let caret = remembered.clamp(0, search::utf16_len(&text) as i64);
     notes::set_key(&mut st, "file", json!(file.to_string_lossy()));
     notes::set_key(&mut st, "caret", json!(caret));
     store.save_state(&st);
     drop(store);
-    window::restore_to_ui(&app, &state, text, caret, Some(file.to_string_lossy().to_string()));
+    window::restore_to_ui(&app, &state, text, caret, Some(file.to_string_lossy().to_string()), None);
     json!({ "ok": true })
 }
 
@@ -212,7 +235,7 @@ pub fn open_page_at(app: AppHandle, state: State<'_, AppState>, path: String, of
         _ => return json!({ "ok": false }),
     };
     let text = notes::read_page(&file);
-    let caret = offset.max(0).min(text.chars().count() as i64);
+    let caret = offset.max(0).min(search::utf16_len(&text) as i64);
     let mut st = store.load_state();
     let mut carets = st.get("carets").cloned().unwrap_or(json!({}));
     notes::set_key(&mut carets, &file.to_string_lossy(), json!(caret));
@@ -221,20 +244,13 @@ pub fn open_page_at(app: AppHandle, state: State<'_, AppState>, path: String, of
     notes::set_key(&mut st, "caret", json!(caret));
     store.save_state(&st);
     drop(store);
-    window::restore_to_ui(&app, &state, text, caret, Some(file.to_string_lossy().to_string()));
+    window::restore_to_ui(&app, &state, text, caret, Some(file.to_string_lossy().to_string()), None);
     json!({ "ok": true })
 }
 
 #[tauri::command]
-pub fn new_page(app: AppHandle, state: State<'_, AppState>) -> Value {
-    let store = state.store.lock().unwrap();
-    let st = store.load_state();
-    let mut st = st;
-    notes::set_key(&mut st, "file", Value::Null);
-    notes::set_key(&mut st, "caret", json!(0));
-    store.save_state(&st);
-    drop(store);
-    window::restore_to_ui(&app, &state, String::new(), 0, None);
+pub fn new_page(app: AppHandle, state: State<'_, AppState>, folder: Option<String>) -> Value {
+    window::new_page(&app, &state, folder.as_deref());
     json!({ "ok": true })
 }
 
@@ -247,7 +263,9 @@ pub fn delete_page(app: AppHandle, state: State<'_, AppState>, path: String) -> 
             _ => return json!({ "ok": false }),
         }
     };
-    notes::trash_file(&file);
+    if !notes::trash_file(&file) {
+        return json!({ "ok": false });
+    }
     let store = state.store.lock().unwrap();
     let mut st = store.load_state();
     let mut carets = st.get("carets").cloned().unwrap_or(json!({}));
@@ -263,7 +281,7 @@ pub fn delete_page(app: AppHandle, state: State<'_, AppState>, path: String) -> 
     store.save_state(&st);
     drop(store);
     if is_current {
-        window::restore_to_ui(&app, &state, String::new(), 0, None);
+        window::restore_to_ui(&app, &state, String::new(), 0, None, None);
     }
     json!({ "ok": true })
 }
@@ -446,7 +464,6 @@ pub fn debug_paths(state: State<'_, AppState>) -> Value {
         "dataDir": store.data_dir.to_string_lossy(),
         "notesDir": store.notes_dir.to_string_lossy(),
         "statePath": store.state_path().to_string_lossy(),
-        "configPath": store.config_path().to_string_lossy(),
-        "reviewsPath": store.reviews_path().to_string_lossy()
+        "configPath": store.config_path().to_string_lossy()
     })
 }

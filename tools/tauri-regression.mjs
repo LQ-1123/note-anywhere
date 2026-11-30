@@ -220,36 +220,6 @@ await check('tag bar under the note shows only this note tags and searches on cl
   assert.equal(await d.evaluate('document.getElementById("tag-bar").hidden'), true, '无标签时标签栏应隐藏');
 });
 
-// ---------- 每日回顾 ----------
-await check('daily review surfaces an old note and typing dismisses it', async () => {
-  // 自己造一篇「一年前的今天」：回归要能独立重复运行，不能依赖上一轮遗留的文件
-  const paths = JSON.parse(
-    await d.evaluate('(async () => JSON.stringify(await window.__TAURI__.core.invoke("debug_paths")))()')
-  );
-  const d0 = new Date();
-  d0.setFullYear(d0.getFullYear() - 1);
-  const pad2 = (n) => String(n).padStart(2, '0');
-  const seeded = path.join(paths.notesDir, `${d0.getFullYear()}-${pad2(d0.getMonth() + 1)}-${pad2(d0.getDate())}_09-00-00.md`);
-  fs.mkdirSync(paths.notesDir, { recursive: true });
-  if (!fs.existsSync(seeded)) {
-    fs.writeFileSync(seeded, '# 一年前的今天\n\n并发写的风险：两个进程同时改同一个配置文件。\n\n#旧标签\n', 'utf8');
-  }
-
-  await d.evaluate('window.__TAURI__.core.invoke("set_setting", { key: "reviewMode", value: "always" })');
-  await d.evaluate('window.__TAURI__.core.invoke("hide_window")');
-  await sleep(500);
-  await d.evaluate('window.__TAURI__.core.invoke("show_window")');
-  await d.until('document.getElementById("review").hidden === false', '回顾横幅未出现', 4000);
-  const label = await d.evaluate('document.getElementById("review-label").textContent');
-  const excerpt = await d.evaluate('document.getElementById("review-text").textContent');
-  assert.ok(/天前|个月前|年前/.test(label), '回顾标签异常: ' + label);
-  assert.ok(excerpt.length > 0, '回顾摘要为空');
-  await d.mouse('.cm-content');
-  await d.type('x');
-  await d.until('document.getElementById("review").hidden === true', '打字后回顾未收起', 3000);
-  await d.evaluate('window.__TAURI__.core.invoke("set_setting", { key: "reviewMode", value: "daily" })');
-});
-
 // ---------- 设置面板 / 主题 ----------
 await check('settings panel opens, reflects host settings and persists changes', async () => {
   await d.mouse('#settings-btn');

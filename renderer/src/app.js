@@ -29,6 +29,7 @@ const editorHost = document.getElementById('editor');
 let currentFile = null;
 let saveTimer = null;
 let listTimer = null;
+let restoringPage = false;
 
 // ---------- 运行时可调设置（由主进程推送/更新） ----------
 const uiSettings = { fontSize: 15, tabWidth: 2, lineNumbers: true, indentDots: true };
@@ -945,13 +946,15 @@ function refreshNotesDir() {
 refreshNotesDir();
 
 // 网络地址原样用；本地绝对路径直接转 file://；相对路径按当前笔记所在目录解析
-function resolveImageSrc(src) {
+function resolveImageSrc(src, page = currentFile) {
   const s = String(src || '').trim();
   if (!s) return '';
   if (/^(https?|data|blob|file):/i.test(s)) return s;
   if (/^[a-zA-Z]:[\\/]/.test(s) || s.startsWith('\\\\')) return fileUrlOf(s);
   if (s.startsWith('/')) return fileUrlOf(s);
-  const file = String(currentFile || '').replace(/\\/g, '/');
+  const root = notesDirCache.replace(/\\/g, '/');
+  if (root && /^assets\//i.test(s)) return fileUrlOf(root + '/' + s);
+  const file = String(page || '').replace(/\\/g, '/');
   const cut = file.lastIndexOf('/');
   const base = cut !== -1 ? file.slice(0, cut) : String(notesDirCache || '').replace(/\\/g, '/');
   if (!base) return fileUrlOf(s);
@@ -1060,7 +1063,7 @@ async function insertPastedImage(file) {
   saveNow(); // 顺手落盘，新页也会因此拿到文件
 }
 
-function buildMdDecos(view) {
+function buildMdDecos(view, file = currentFile) {
   const st = view.state;
   const head = st.selection.main.head;
   const inline = [];
@@ -1074,7 +1077,7 @@ function buildMdDecos(view) {
       const from = ref.from;
       const to = ref.to;
 
-      if (name === 'Table') {
+      if (name === 'Table' && !st.readOnly) {
         // 表格整体交给表格卡片插件；渲染态的行不再做行内处理
         if (head < from || head > to) {
           for (let pos = from; pos <= to; ) {
@@ -1134,7 +1137,7 @@ function buildMdDecos(view) {
           if (parsed) {
             inline.push(
               Decoration.replace({
-                widget: new ImageWidget(resolveImageSrc(parsed.src), parsed.alt),
+                widget: new ImageWidget(resolveImageSrc(parsed.src, file), parsed.alt),
               }).range(from, to)
             );
             return false; // 整段已被组件替换，不再进子节点
@@ -1406,7 +1409,6 @@ if (bridge.onVisibility) {
       cancelTableRenderWait();
       tableRenderOk = window.__tableRenderOk = false;
       window.__tableRenderState = { visible: false, ready: false, reason: 'hidden' };
-      hideReview(); // 下次呼出重新判定要不要推回顾
       // 隐藏时不触发测量；装饰在下一次可见时重建。
     }
   });
@@ -1947,13 +1949,11 @@ const view = new EditorView({
           }
           if (slash.open && handleSlashKey(event)) return true;
           if (event.key === 'Escape') {
-            flushAndSend();
-            bridge.hide();
+            void flushAndSend().then(() => bridge.hide(), showDocumentError);
             return true;
           }
           if (event.altKey && !event.ctrlKey && (event.key === 'n' || event.key === 'N')) {
-            flushAndSend();
-            bridge.newPage();
+            void changePage(() => bridge.newPage());
             return true;
           }
           // Alt+Del：删除当前页（普通 Del 完全保留给文本编辑）
@@ -1984,12 +1984,12 @@ const view = new EditorView({
       })),
       EditorView.updateListener.of((u) => {
         if (u.docChanged) {
-          // 开始打字就收起回顾横幅：它是唤起记忆用的，不该挡着你写
-          if (u.transactions.some((tr) => tr.isUserEvent('input') || tr.isUserEvent('delete'))) hideReview();
           renderTitle();
           renderCurrentTags(); // 正文下方的标签栏：随文档即时更新
-          clearTimeout(saveTimer);
-          saveTimer = setTimeout(saveNow, 600);
+          if (!restoringPage) {
+            clearTimeout(saveTimer);
+            saveTimer = setTimeout(saveNow, 600);
+          }
         }
         if (u.selectionSet) hideCtx();
         handleSlashUpdate(u);
@@ -2123,12 +2123,15 @@ function confirmDelete(page) {
   const name = page.path.split(/[\\/]/).pop();
   openModal({
     title: '删除这一页？',
-    text: name + ' 将被永久删除，不可恢复。',
+    text: name + ' 将移入回收站。',
     okLabel: '删除',
     danger: true,
     onOk: () => {
       bridge.deletePage(page.path).then((r) => {
-        if (r && r.ok) refreshList();
+        if (r?.ok) {
+          closeSplitPage(page.path);
+          refreshList();
+        }
       });
     },
   });
@@ -2161,8 +2164,6 @@ function fillSettings(s) {
   document.getElementById('set-linenumbers').checked = s.lineNumbers !== false;
   document.getElementById('set-indentdots').checked = s.indentDots !== false;
   document.getElementById('set-alwaysontop').checked = s.alwaysOnTop !== false;
-  segSet('set-reviewmode', s.reviewMode || 'daily');
-  segSet('set-reviewdays', String(s.reviewMinDays || 7));
   document.getElementById('set-version').textContent = 'NoteAnywhere v' + s.version;
 }
 
@@ -2264,18 +2265,6 @@ document.getElementById('set-tabwidth').addEventListener('click', (e) => {
   if (!b) return;
   bridge.setSetting('tabWidth', Number(b.dataset.v)).then((r) => r && r.ok && segSet('set-tabwidth', b.dataset.v));
 });
-document.getElementById('set-reviewmode').addEventListener('click', (e) => {
-  const b = e.target.closest('button');
-  if (!b) return;
-  bridge.setSetting('reviewMode', b.dataset.v).then((r) => r && r.ok && segSet('set-reviewmode', b.dataset.v));
-});
-document.getElementById('set-reviewdays').addEventListener('click', (e) => {
-  const b = e.target.closest('button');
-  if (!b) return;
-  bridge.setSetting('reviewMinDays', Number(b.dataset.v)).then((r) => r && r.ok && segSet('set-reviewdays', b.dataset.v));
-});
-
-// 开关类
 for (const [id, key] of [
   ['set-autostart', 'autostart'],
   ['set-livepreview', 'livePreview'],
@@ -2302,6 +2291,7 @@ document.getElementById('set-font-plus').addEventListener('click', () => {
 document.getElementById('set-notesdir-change').addEventListener('click', async () => {
   const r = await bridge.pickNotesDir();
   if (r && r.ok) {
+    for (const path of splitPages.keys()) closeSplitPage(path);
     notesDirCache = String(r.dir || ''); // 相对图片路径的解析基准随之更新
     document.getElementById('set-notesdir').textContent = r.dir;
     refreshList();
@@ -2604,106 +2594,480 @@ function formatDate(ms) {
   return d.getFullYear() + '年' + (d.getMonth() + 1) + '月' + d.getDate() + '日';
 }
 
-async function refreshList() {
-  let data;
-  try {
-    data = await bridge.listPages();
-  } catch {
-    return;
-  }
-  currentFile = data.current;
-  listEl.textContent = '';
+const expandedFolders = new Set(JSON.parse(localStorage.getItem('expanded-folders') || '[]'));
+const documentPanes = document.getElementById('document-panes');
+const treeSidebar = document.getElementById('side');
+let tree = { pages: [], folders: [], root: '' };
+let listRequest = 0;
+let draggedPage = null;
+let pageChanging = false;
+let draftFolder = null;
+const splitPages = new Map();
+const MAX_SPLIT_PAGES = 3;
+let focusedSplit = null;
 
-  if (!data.pages.length) {
+function setFolderExpanded(path, expanded) {
+  if (expanded) expandedFolders.add(path);
+  else expandedFolders.delete(path);
+  localStorage.setItem('expanded-folders', JSON.stringify([...expandedFolders]));
+}
+
+function revealPage(path) {
+  let folder = tree.pages.find((page) => page.path === path)?.folder;
+  const parents = new Map(tree.folders.map((entry) => [entry.path, entry.parent]));
+  while (parents.has(folder)) {
+    setFolderExpanded(folder, true);
+    folder = parents.get(folder);
+  }
+}
+
+async function refreshList(reveal = false) {
+  const request = ++listRequest;
+  const data = await bridge.listPages().catch(() => null);
+  if (!data || request !== listRequest) return;
+  tree = data;
+  currentFile = data.current;
+  if (currentFile) draftFolder = null;
+  if (reveal) revealPage(currentFile);
+  if (!draggedPage) renderTree();
+}
+
+function renderTree() {
+  const children = new Map();
+  for (const entry of [...tree.folders, ...tree.pages]) {
+    const parent = entry.parent || entry.folder;
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(entry);
+  }
+  function renderFolderContents(parent, container) {
+    for (const entry of children.get(parent) || []) {
+      container.appendChild(entry.parent ? renderFolder(entry) : renderPageRow(entry));
+    }
+    if (draftFolder !== null && parent === (draftFolder || tree.root)) {
+      container.appendChild(renderPageRow({ path: null, title: titleFrom(view.state.doc.toString()) }));
+    }
+  }
+  function renderFolder(folder) {
+    const branch = document.createElement('div');
+    const row = document.createElement('div');
+    row.className = 'folder-row';
+    row.dataset.folder = folder.path;
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'folder-toggle';
+    const arrow = document.createElement('span');
+    arrow.setAttribute('aria-hidden', 'true');
+    const name = document.createElement('span');
+    name.textContent = folder.name;
+    name.title = folder.name;
+    toggle.append(arrow, name);
+    const contents = document.createElement('div');
+    contents.className = 'folder-children';
+    const update = () => {
+      const expanded = expandedFolders.has(folder.path);
+      toggle.setAttribute('aria-expanded', String(expanded));
+      arrow.textContent = expanded ? '▾' : '▸';
+      contents.hidden = !expanded;
+      if (expanded && !contents.hasChildNodes()) renderFolderContents(folder.path, contents);
+    };
+    toggle.addEventListener('click', () => {
+      setFolderExpanded(folder.path, !expandedFolders.has(folder.path));
+      update();
+    });
+    const addNote = folderAction('＋', '在此文件夹新建文档', () => {
+      setFolderExpanded(folder.path, true);
+      update();
+      void changePage(() => bridge.newPage(folder.path));
+    });
+    const icon = folderButton.querySelector('svg').cloneNode(true);
+    const addFolder = folderAction(icon, '新建子文件夹', () => showFolderDialog(folder.path));
+    row.append(toggle, addFolder, addNote);
+    branch.append(row, contents);
+    update();
+    return branch;
+  }
+  listEl.replaceChildren();
+  renderFolderContents(tree.root, listEl);
+  if (!listEl.hasChildNodes()) {
     const tip = document.createElement('div');
     tip.id = 'empty-tip';
     tip.textContent = '目录还是空的';
     listEl.appendChild(tip);
-    return;
-  }
-
-  for (const page of data.pages) {
-    const item = document.createElement('div');
-    item.className = 'page-item' + (page.path === currentFile ? ' active' : '');
-    item.dataset.path = page.path;
-
-    const meta = document.createElement('div');
-    meta.className = 'page-meta';
-    meta.style.minWidth = '0';
-
-    const title = document.createElement('div');
-    title.className = 'page-title';
-    title.textContent = page.title;
-    meta.appendChild(title);
-
-    const sub = document.createElement('div');
-    sub.className = 'page-sub';
-    sub.textContent = formatDate(page.mtime);
-    meta.appendChild(sub);
-
-    item.appendChild(meta);
-
-    // 侧栏每行显示这篇的标签（宿主随 listPages 一起给出）；多于一个时补 +N
-    const pageTags = Array.isArray(page.tags) ? page.tags : [];
-    if (pageTags.length) {
-      const wrap = document.createElement('div');
-      wrap.className = 'page-tags';
-      wrap.title = pageTags.map((t) => '#' + t).join(' ');
-      const chip = document.createElement('span');
-      chip.className = 'page-tag';
-      chip.textContent = '#' + pageTags[0];
-      wrap.appendChild(chip);
-      if (pageTags.length > 1) {
-        const more = document.createElement('span');
-        more.className = 'page-tag-more';
-        more.textContent = '+' + (pageTags.length - 1);
-        wrap.appendChild(more);
-      }
-      item.appendChild(wrap);
-    }
-
-    const del = document.createElement('button');
-    del.className = 'page-del';
-    del.title = '删除这一页';
-    del.textContent = '×';
-    del.addEventListener('click', (e) => {
-      e.stopPropagation();
-      confirmDelete(page);
-    });
-    item.appendChild(del);
-
-    listEl.appendChild(item);
   }
 }
 
-listEl.addEventListener('click', (e) => {
-  const item = e.target.closest('.page-item');
-  if (!item || item.dataset.path === currentFile) return;
-  flushAndSend();
-  bridge.openPage(item.dataset.path);
+function folderAction(label, title, run) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'folder-add';
+  button.append(label);
+  button.title = title;
+  button.setAttribute('aria-label', title);
+  button.addEventListener('click', run);
+  return button;
+}
+
+function renderPageRow(page) {
+  const item = document.createElement('div');
+  item.className = 'page-item' + (page.path === currentFile ? ' active' : '');
+  if (page.path) item.dataset.path = page.path;
+  else item.classList.add('draft');
+  if (splitPages.has(page.path)) {
+    item.classList.add('locked');
+    if (focusedSplit?.page.path === page.path) item.classList.add('split-active');
+    const lock = document.createElement('span');
+    lock.className = 'page-lock';
+    lock.title = '已锁定在分栏';
+    lock.setAttribute('aria-label', lock.title);
+    lock.innerHTML = '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/></svg>';
+    item.appendChild(lock);
+  }
+
+  const meta = document.createElement('div');
+  meta.className = 'page-meta';
+  meta.style.minWidth = '0';
+
+  const title = document.createElement('div');
+  title.className = 'page-title';
+  title.textContent = page.title;
+  meta.appendChild(title);
+
+  if (!page.path) {
+    item.appendChild(meta);
+    return item;
+  }
+
+  const sub = document.createElement('div');
+  sub.className = 'page-sub';
+  sub.textContent = formatDate(page.mtime);
+  meta.appendChild(sub);
+
+  item.appendChild(meta);
+
+  // 侧栏每行显示这篇的标签（宿主随 listPages 一起给出）；多于一个时补 +N
+  const pageTags = Array.isArray(page.tags) ? page.tags : [];
+  if (pageTags.length) {
+    const wrap = document.createElement('div');
+    wrap.className = 'page-tags';
+    wrap.title = pageTags.map((t) => '#' + t).join(' ');
+    const chip = document.createElement('span');
+    chip.className = 'page-tag';
+    chip.textContent = '#' + pageTags[0];
+    wrap.appendChild(chip);
+    if (pageTags.length > 1) {
+      const more = document.createElement('span');
+      more.className = 'page-tag-more';
+      more.textContent = '+' + (pageTags.length - 1);
+      wrap.appendChild(more);
+    }
+    item.appendChild(wrap);
+  }
+
+  const del = document.createElement('button');
+  del.className = 'page-del';
+  del.title = '删除这一页';
+  del.textContent = '×';
+  del.addEventListener('click', (e) => {
+    e.stopPropagation();
+    confirmDelete(page);
+  });
+  item.appendChild(del);
+
+  item.draggable = true;
+  return item;
+}
+
+async function changePage(action) {
+  if (pageChanging) return;
+  pageChanging = true;
+  try {
+    await flushAndSend();
+    const result = await action();
+    if (result?.ok === false) throw new Error('找不到目标文档');
+  } catch (error) {
+    showDocumentError(error);
+  } finally {
+    pageChanging = false;
+  }
+}
+
+function showDocumentError(error) {
+  openModal({ title: '操作失败', text: String(error.message || error), okLabel: '确定' });
+}
+
+listEl.addEventListener('click', (event) => {
+  const item = event.target.closest('.page-item');
+  if (item?.dataset.path) openDocument(item.dataset.path);
+  else if (item?.classList.contains('draft')) view.focus();
 });
 
-document.getElementById('new-btn').addEventListener('click', () => {
-  flushAndSend();
-  bridge.newPage();
+function discardBlankDraft() {
+  if (draftFolder === null || view.state.doc.toString().trim()) return;
+  draftFolder = null;
+  listEl.querySelector('.page-item.draft')?.remove();
+  if (!listEl.hasChildNodes()) renderTree();
+}
+
+function leaveDraft(event) {
+  if (!editorHost.contains(event.target) && !event.target.closest('.page-item.draft')) {
+    discardBlankDraft();
+  }
+}
+
+document.addEventListener('pointerdown', leaveDraft, true);
+document.addEventListener('focusin', leaveDraft);
+bridge.onVisibility?.((visible) => {
+  if (!visible) discardBlankDraft();
 });
+
+function openDocument(path, offset) {
+  discardBlankDraft();
+  const split = splitPages.get(path);
+  if (split) {
+    focusSplitPage(split, offset);
+    return;
+  }
+  if (offset !== undefined) void changePage(() => bridge.openPageAt(path, offset));
+  else if (path !== currentFile) void changePage(() => bridge.openPage(path));
+  else view.focus();
+}
+
+document.getElementById('new-btn').addEventListener('click', () => {
+  void changePage(() => bridge.newPage());
+});
+
+const folderDialog = document.getElementById('folder-dialog');
+const folderForm = folderDialog.querySelector('form');
+const folderName = document.getElementById('folder-name');
+const folderError = document.getElementById('folder-error');
+const folderSubmit = folderForm.querySelector('[type="submit"]');
+let folderParent = '';
+
+function showFolderDialog(parent) {
+  if (!parent) return;
+  folderParent = parent;
+  folderForm.reset();
+  folderError.textContent = '';
+  folderDialog.showModal();
+  folderName.focus();
+}
+
+const folderButton = document.getElementById('folder-btn');
+folderButton.addEventListener('click', () => showFolderDialog(tree.root));
+document.getElementById('folder-cancel').addEventListener('click', () => folderDialog.close());
+folderForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const name = folderName.value.trim();
+  if (!name || folderSubmit.disabled) return;
+  folderSubmit.disabled = true;
+  try {
+    await bridge.createFolder(folderParent, name);
+    setFolderExpanded(folderParent, true);
+    folderDialog.close();
+    await refreshList();
+  } catch (error) {
+    folderError.textContent = String(error.message || error);
+  } finally {
+    folderSubmit.disabled = false;
+  }
+});
+
+function finishPageDrag() {
+  draggedPage = null;
+  for (const target of document.querySelectorAll('.drop-target')) {
+    target.classList.remove('drop-target');
+  }
+  renderTree();
+}
+
+listEl.addEventListener('dragstart', (event) => {
+  const item = event.target.closest('.page-item');
+  if (!item) return;
+  draggedPage = tree.pages.find((page) => page.path === item.dataset.path);
+  if (!draggedPage) return;
+  event.dataTransfer.effectAllowed = 'copyMove';
+  event.dataTransfer.setData('application/x-noteanywhere-page', draggedPage.path);
+});
+listEl.addEventListener('dragend', finishPageDrag);
+
+function folderDropTarget(event) {
+  return event.target.closest('.folder-row') || event.target.closest('#side-head')?.parentElement;
+}
+
+treeSidebar.addEventListener('dragover', (event) => {
+  const target = folderDropTarget(event);
+  if (!draggedPage || !target) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = 'move';
+  for (const row of treeSidebar.querySelectorAll('.drop-target')) row.classList.remove('drop-target');
+  treeSidebar.classList.toggle('drop-target', target === treeSidebar);
+  target.classList.add('drop-target');
+});
+treeSidebar.addEventListener('dragleave', (event) => {
+  const target = folderDropTarget(event);
+  if (target && !target.contains(event.relatedTarget)) target.classList.remove('drop-target');
+});
+treeSidebar.addEventListener('drop', (event) => {
+  const target = folderDropTarget(event);
+  if (!draggedPage || !target) return;
+  event.preventDefault();
+  const page = draggedPage;
+  const folder = target.dataset.folder || tree.root;
+  finishPageDrag();
+  void changePage(async () => {
+    const moved = await bridge.movePage(page.path, folder);
+    if (currentFile === page.path) currentFile = moved.path;
+    const split = splitPages.get(page.path);
+    if (split) {
+      splitPages.delete(page.path);
+      split.page = { ...page, path: moved.path };
+      splitPages.set(moved.path, split);
+    }
+    setFolderExpanded(folder, true);
+    await refreshList();
+  });
+});
+
+documentPanes.addEventListener('dragover', (event) => {
+  if (!draggedPage) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = draggedPage.path === currentFile ||
+    (!splitPages.has(draggedPage.path) && splitPages.size >= MAX_SPLIT_PAGES) ? 'none' : 'copy';
+  documentPanes.classList.toggle('drop-target', event.dataTransfer.dropEffect === 'copy');
+}, true);
+documentPanes.addEventListener('dragleave', (event) => {
+  if (!documentPanes.contains(event.relatedTarget)) documentPanes.classList.remove('drop-target');
+});
+documentPanes.addEventListener('drop', (event) => {
+  if (!draggedPage) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const page = draggedPage;
+  finishPageDrag();
+  void openSplitPage(page);
+}, true);
+
+async function openSplitPage(page) {
+  if (splitPages.has(page.path)) {
+    focusSplitPage(splitPages.get(page.path));
+    return;
+  }
+  if (pageChanging || page.path === currentFile || splitPages.size >= MAX_SPLIT_PAGES) return;
+  pageChanging = true;
+  try {
+    await flushAndSend();
+    const text = await bridge.readSplitPage(page.path);
+    const pane = document.createElement('section');
+    pane.className = 'split-pane';
+    pane.setAttribute('aria-label', page.title);
+    const header = document.createElement('header');
+    const title = document.createElement('span');
+    title.className = 'split-title';
+    title.textContent = titleFrom(text, page.title);
+    title.title = title.textContent;
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'split-close';
+    close.textContent = '×';
+    close.title = '关闭分栏';
+    close.setAttribute('aria-label', close.title);
+    const reader = document.createElement('div');
+    reader.className = 'split-reader';
+    header.append(title, close);
+    pane.append(header, reader);
+    const split = { page, pane, title, view: null };
+    close.addEventListener('click', () => closeSplitPage(split.page.path));
+    documentPanes.appendChild(pane);
+    split.view = new EditorView({
+      parent: reader,
+      doc: text,
+      extensions: [
+        EditorState.readOnly.of(true),
+        EditorView.contentAttributes.of({ 'aria-label': page.title, 'aria-readonly': 'true' }),
+        EditorView.lineWrapping,
+        markdown({ base: markdownLanguage }),
+        syntaxHighlighting(highlight),
+        ViewPlugin.fromClass(class {
+          constructor(reader) {
+            this.decorations = buildMdDecos(reader, split.page.path);
+          }
+          update(update) {
+            if (update.docChanged || update.selectionSet || update.viewportChanged) {
+              this.decorations = buildMdDecos(update.view, split.page.path);
+            }
+          }
+        }, { decorations: (plugin) => plugin.decorations }),
+      ],
+    });
+    splitPages.set(page.path, split);
+    pane.addEventListener('focusin', () => setFocusedSplit(split));
+    header.addEventListener('click', (event) => {
+      if (event.target !== close) focusSplitPage(split);
+    });
+    documentPanes.dataset.count = String(1 + splitPages.size);
+    focusSplitPage(split);
+    renderTree();
+  } catch (error) {
+    showDocumentError(error);
+  } finally {
+    pageChanging = false;
+  }
+}
+
+function setFocusedSplit(split) {
+  if (focusedSplit === split) return;
+  focusedSplit?.pane.classList.remove('focused');
+  focusedSplit = split;
+  focusedSplit?.pane.classList.add('focused');
+  for (const row of listEl.querySelectorAll('.locked')) {
+    row.classList.toggle('split-active', row.dataset.path === focusedSplit?.page.path);
+  }
+  renderTitle();
+}
+
+function focusSplitPage(split, offset) {
+  if (offset !== undefined) {
+    split.view.dispatch({ selection: { anchor: Math.min(Math.max(0, offset), split.view.state.doc.length) }, scrollIntoView: true });
+  }
+  setFocusedSplit(split);
+  split.view.focus();
+}
+
+function closeSplitPage(path) {
+  const split = splitPages.get(path);
+  if (!split) return;
+  splitPages.delete(path);
+  split.view.destroy();
+  split.pane.remove();
+  documentPanes.dataset.count = String(1 + splitPages.size);
+  if (focusedSplit === split) {
+    setFocusedSplit(null);
+    view.focus();
+  }
+  renderTree();
+}
+
+editorHost.addEventListener('focusin', () => setFocusedSplit(null));
 
 // ---------- 保存与标题 ----------
 
-function titleFrom(text) {
+function titleFrom(text, fallback = '新的一页') {
   const first = text
     .split('\n', 1)[0]
     .replace(/^#{1,6}\s*/, '')
     .replace(/<[^>]*>?/g, '') // 顶栏标题不显示行内 HTML 标签
     .trim();
-  return first ? first.slice(0, 60) : '新的一页';
+  return first ? first.slice(0, 60) : fallback;
 }
 
 function renderTitle() {
   const text = view.state.doc.toString();
-  const name = titleFrom(text);
+  const draftTitle = listEl.querySelector('.page-item.draft .page-title');
+  if (draftTitle) draftTitle.textContent = titleFrom(text);
+  const name = focusedSplit?.title.textContent ?? titleFrom(text);
   titleEl.textContent = name;
-  titleEl.classList.toggle('named', name !== '新的一页' && text.trim() !== '');
+  titleEl.title = name;
+  titleEl.classList.toggle('named', Boolean(focusedSplit || text.trim()));
 }
 
 function flashSaved() {
@@ -2714,18 +3078,31 @@ function flashSaved() {
   savedAt.classList.add('show');
 }
 
+let savingPage = Promise.resolve();
+
 function saveNow() {
   flushTableInput();
   const text = view.state.doc.toString();
-  bridge.save(text, view.state.selection.main.head);
-  if (text.trim()) flashSaved();
-  clearTimeout(listTimer);
-  listTimer = setTimeout(refreshList, 350); // 新文件落盘后侧栏补上
+  const caret = view.state.selection.main.head;
+  const pending = savingPage.catch(() => {}).then(async () => {
+    await bridge.save(text, caret);
+    if (text.trim()) flashSaved();
+    clearTimeout(listTimer);
+    if (draftFolder !== null && text.trim()) await refreshList();
+    else listTimer = setTimeout(() => refreshList(), 350);
+  });
+  savingPage = pending;
+  pending.catch((error) => {
+    console.error('[save]', error);
+    savedAt.textContent = '保存失败';
+    savedAt.classList.add('show');
+  });
+  return pending;
 }
 
 function flushAndSend() {
   clearTimeout(saveTimer);
-  saveNow();
+  return saveNow();
 }
 
 // ---------- 全文搜索 / 标签 ----------
@@ -2878,13 +3255,11 @@ function moveSearchSelection(dir) {
   if (sel && sel.scrollIntoView) sel.scrollIntoView({ block: 'nearest' });
 }
 
-async function openSearchHit(i) {
+function openSearchHit(i) {
   const it = search.items[i];
   if (!it) return;
   closeSearch();
-  try {
-    await bridge.openPageAt(it.file, it.offset); // 切页 + 光标定位到命中处
-  } catch {}
+  openDocument(it.file, it.offset);
 }
 
 searchInput.addEventListener('input', () => runSearch(searchInput.value));
@@ -3012,68 +3387,20 @@ function renderCurrentTags() {
   }
 }
 
-// ---------- 每日回顾 ----------
-
-const reviewEl = document.getElementById('review');
-const reviewLabelEl = document.getElementById('review-label');
-const reviewDateEl = document.getElementById('review-date');
-const reviewTextEl = document.getElementById('review-text');
-
-const review = { note: null, shown: [] };
-
-function hideReview() {
-  if (reviewEl.hidden) return;
-  reviewEl.hidden = true;
-  const note = review.note;
-  review.note = null;
-  if (note) bridge.reviewDismiss(note.file); // 记一笔，避免很快又推同一篇
-}
-
-function showReview(note) {
-  if (!note || !note.file) return;
-  const prev = review.note;
-  if (prev && prev.file !== note.file) bridge.reviewDismiss(prev.file);
-  review.note = note;
-  if (!review.shown.includes(note.file)) review.shown.push(note.file);
-  reviewLabelEl.textContent = note.label || '旧笔记';
-  reviewDateEl.textContent = (note.title ? note.title + ' · ' : '') + (note.date || '');
-  reviewTextEl.textContent = note.excerpt || '';
-  reviewEl.hidden = false;
-}
-
-document.getElementById('review-open').addEventListener('click', async () => {
-  const note = review.note;
-  if (!note) return;
-  reviewEl.hidden = true; // 打开原页本身就说明看过，不必再记一次
-  review.note = null;
-  try {
-    await bridge.openPage(note.file);
-  } catch {}
-});
-
-document.getElementById('review-next').addEventListener('click', async () => {
-  let res = null;
-  try {
-    res = await bridge.reviewNote(review.shown);
-  } catch {}
-  if (res && res.ok && res.note) showReview(res.note);
-  else hideReview(); // 没有别的可回顾了
-});
-
-document.getElementById('review-close').addEventListener('click', hideReview);
-
-if (bridge.onReview) bridge.onReview(showReview);
-
 // ---------- 恢复页面（呼出/切换/新建） ----------
 
-bridge.onRestore(({ text, caret, file }) => {
+bridge.onRestore(({ text, caret, file, draftFolder: newDraftFolder }) => {
   cancelTableFocus();
   endTableEdit();
   clearTimeout(saveTimer);
   closeModal();
   closeSettings();
   closeSearch();
-  const changedPage = currentFile !== (file || null);
+  if (file) closeSplitPage(file);
+  setFocusedSplit(null);
+  const changedPage = currentFile !== (file || null) || typeof newDraftFolder === 'string';
+  currentFile = file || null;
+  restoringPage = true;
   if (changedPage) {
     tableColumnWidths = new Map();
     view.dispatch({ effects: historyComp.reconfigure([]) });
@@ -3084,11 +3411,16 @@ bridge.onRestore(({ text, caret, file }) => {
   const pos = Math.min(Math.max(0, caret | 0), text.length);
   view.dispatch({ selection: { anchor: pos }, scrollIntoView: true });
   if (changedPage) view.dispatch({ effects: historyComp.reconfigure(history()) });
+  restoringPage = false;
   view.focus();
-  currentFile = file || null;
+  draftFolder = newDraftFolder ?? null;
+  if (draftFolder !== null) {
+    renderTree();
+    listEl.querySelector('.page-item.draft')?.scrollIntoView({ block: 'nearest' });
+  }
   renderTitle();
   savedAt.classList.remove('show');
-  refreshList();
+  refreshList(changedPage);
 
   const stage = document.getElementById('stage');
   stage.classList.remove('in');

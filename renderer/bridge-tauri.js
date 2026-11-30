@@ -42,16 +42,18 @@
     onSettingsChanged: sub('settings'),
     onOpenSettings: sub('openSettings'),
     onVisibility: sub('visibility'),
-    onReview: sub('review'),
 
     getSettings: () => call('get_settings'),
     setSetting: (key, value) => call('set_setting', { key, value }),
     pickNotesDir: () => call('pick_notes_dir'),
+    createFolder: (parent, name) => call('create_folder', { parent, name }),
+    movePage: (path, folder) => call('move_page', { path, folder }),
+    readSplitPage: (path) => call('read_split_page', { path }),
     listPages: () => call('list_pages'),
     searchNotes: (query) => call('search_notes', { query }),
     listTags: () => call('list_tags'),
     openPageAt: (path, offset) => call('open_page_at', { path, offset }),
-    openPage: (p) => fire('open_page', { path: p }),
+    openPage: (p) => call('open_page', { path: p }),
     deletePage: (p) => call('delete_page', { path: p }),
     resetWindow: () => call('reset_window'),
     openPath: (target) => call('open_path', { target }),
@@ -63,11 +65,9 @@
         mime: mime || 'image/png',
       }),
     saveClipboardImage: () => call('save_clipboard_image'),
-    save: (text, caret) => fire('save_page', { text, caret }),
+    save: (text, caret) => call('save_page', { text, caret }),
     hide: () => fire('hide_window'),
-    newPage: () => fire('new_page'),
-    reviewNote: (exclude) => call('review_note', { exclude: exclude || [] }),
-    reviewDismiss: (path) => call('review_dismiss', { path }),
+    newPage: (folder) => call('new_page', { folder }),
 
     // Tauri 专有：前端就绪报到（窗口由配置创建，没有 did-finish-load 钩子）
     ready: () => call('frontend_ready'),
@@ -78,7 +78,6 @@
   wire('settings-changed', 'settings');
   wire('open-settings', 'openSettings');
   wire('win-visibility', 'visibility');
-  wire('review', 'review');
 
   const ready = () => {
     window.bridge.ready().catch((err) => console.error('[bridge] ready failed', err));

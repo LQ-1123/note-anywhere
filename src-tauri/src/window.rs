@@ -2,7 +2,6 @@
 // buildTrayMenu/sendTheme 等。
 
 use crate::notes;
-use crate::review;
 use crate::state::AppState;
 use serde_json::{json, Value};
 use std::fs;
@@ -32,12 +31,13 @@ pub fn restore_to_ui(
     text: String,
     caret: i64,
     file: Option<String>,
+    draft_folder: Option<&str>,
 ) {
     *state.loaded_file.lock().unwrap() = file.clone();
     emit(
         app,
         "restore",
-        json!({ "text": text, "caret": caret, "file": file }),
+        json!({ "text": text, "caret": caret, "file": file, "draftFolder": draft_folder }),
     );
 }
 
@@ -47,7 +47,9 @@ pub fn restore_current(app: &AppHandle, state: &AppState) {
         let store = state.store.lock().unwrap();
         let st = store.load_state();
         (
-            st.get("file").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            st.get("file").and_then(Value::as_str)
+                .and_then(|p| notes::safe_page_path(&store, p))
+                .map(|p| p.to_string_lossy().into_owned()),
             st.get("caret").and_then(|v| v.as_i64()).unwrap_or(0),
         )
     };
@@ -57,7 +59,7 @@ pub fn restore_current(app: &AppHandle, state: &AppState) {
     };
     // 光标是 CodeMirror 位置（UTF-16 码元），按码元长度收敛
     let caret = caret.min(crate::search::utf16_len(&text) as i64).max(0);
-    restore_to_ui(app, state, text, caret, file);
+    restore_to_ui(app, state, text, caret, file, None);
 }
 
 pub fn show(app: &AppHandle, state: &AppState) {
@@ -68,11 +70,6 @@ pub fn show(app: &AppHandle, state: &AppState) {
     let _ = win.set_focus();
     emit_visibility(app, true);
     restore_current(app, state);
-    // 每日回顾：没有可回顾的内容时不消耗当天名额
-    let note = review::maybe_auto_review(&state.store.lock().unwrap());
-    if let Some(note) = note {
-        emit(app, "review", note);
-    }
 }
 
 pub fn hide(app: &AppHandle, state: &AppState) {
@@ -112,15 +109,17 @@ pub fn toggle(app: &AppHandle) {
     }
 }
 
-pub fn new_page(app: &AppHandle, state: &AppState) {
-    {
-        let store = state.store.lock().unwrap();
-        let mut st = store.load_state();
-        notes::set_key(&mut st, "file", Value::Null);
-        notes::set_key(&mut st, "caret", json!(0));
-        store.save_state(&st);
-    }
-    restore_to_ui(app, state, String::new(), 0, None);
+pub fn new_page(app: &AppHandle, state: &AppState, folder: Option<&str>) {
+    let store = state.store.lock().unwrap();
+    let folder = folder.and_then(|path| notes::safe_folder_path(&store, path));
+    let mut st = store.load_state();
+    notes::set_key(&mut st, "draftFolder", json!(folder));
+    notes::set_key(&mut st, "file", Value::Null);
+    notes::set_key(&mut st, "caret", json!(0));
+    store.save_state(&st);
+    drop(store);
+    let draft_folder = folder.as_deref().and_then(Path::to_str).unwrap_or("");
+    restore_to_ui(app, state, String::new(), 0, None, Some(draft_folder));
 }
 
 pub fn apply_theme(app: &AppHandle, mode: &str) {
@@ -211,7 +210,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
             "new" => {
                 let state = app.state::<AppState>();
                 show(app, &state);
-                new_page(app, &state);
+                new_page(app, &state, None);
             }
             "folder" => {
                 let path = {

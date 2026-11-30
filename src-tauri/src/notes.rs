@@ -72,36 +72,67 @@ fn strip_tags(s: &str) -> String {
     out
 }
 
-/// 渲染层传来的路径必须是笔记目录根层下的 .md，防止路径穿越
-pub fn safe_page_path(store: &Store, p: &str) -> Option<PathBuf> {
-    if p.is_empty() {
-        return None;
+pub fn safe_folder_path(store: &Store, path: &str) -> Option<PathBuf> {
+    let folder = PathBuf::from(path);
+    let relative = folder.strip_prefix(&store.notes_dir).ok()?;
+    let mut parent = store.notes_dir.clone();
+    for (i, part) in relative.components().enumerate() {
+        let std::path::Component::Normal(name) = part else {
+            return None;
+        };
+        if i == 0 && name.eq_ignore_ascii_case("assets") {
+            return None;
+        }
+        parent.push(name);
+        let metadata = fs::symlink_metadata(&parent).ok()?;
+        if !metadata.is_dir() || is_link(&metadata) {
+            return None;
+        }
     }
-    let resolved = PathBuf::from(p);
-    let resolved = if resolved.is_absolute() {
-        resolved
-    } else {
-        std::env::current_dir().ok()?.join(resolved)
-    };
-    let root = store.notes_dir.clone();
-    let name = resolved.file_name()?.to_string_lossy().to_string();
-    if !name.to_ascii_lowercase().ends_with(".md") {
-        return None;
-    }
-    // 必须在笔记根目录下且不能再有子目录
-    if resolved.parent() != Some(root.as_path()) {
-        return None;
-    }
-    Some(resolved)
+    parent.is_dir().then_some(parent)
 }
 
-pub fn new_file_path(store: &Store) -> PathBuf {
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Windows junctions are reparse points too.
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
+}
+
+pub fn safe_page_path(store: &Store, path: &str) -> Option<PathBuf> {
+    let file = PathBuf::from(path);
+    safe_folder_path(store, file.parent()?.to_str()?)?;
+    if !file.extension()?.eq_ignore_ascii_case("md") {
+        return None;
+    }
+    let metadata = fs::symlink_metadata(&file).ok()?;
+    (metadata.is_file() && !is_link(&metadata)).then_some(file)
+}
+
+pub fn valid_folder_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|suffix| {
+                matches!(suffix, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³")
+            })
+        });
+    !name.is_empty() && !name.ends_with('.') && !device
+        && !name.eq_ignore_ascii_case("assets")
+        && !name.chars().any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
+}
+
+fn new_file_path(folder: &Path) -> PathBuf {
     let now = chrono::Local::now();
     let base = now.format("%Y-%m-%d_%H-%M-%S").to_string();
-    let mut file = store.notes_dir.join(format!("{}.md", base));
+    let mut file = folder.join(format!("{}.md", base));
     let mut i = 2;
     while file.exists() {
-        file = store.notes_dir.join(format!("{}-{}.md", base, i));
+        file = folder.join(format!("{}-{}.md", base, i));
         i += 1;
     }
     file
@@ -110,58 +141,54 @@ pub fn new_file_path(store: &Store) -> PathBuf {
 pub fn list_pages(store: &Store) -> Value {
     store.ensure_notes_dir();
     let state = store.load_state();
-    let mut pages: Vec<Value> = Vec::new();
-    if let Ok(entries) = fs::read_dir(&store.notes_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let name = path
-                .file_name()
-                .map(|s| s.to_string_lossy().to_ascii_lowercase())
-                .unwrap_or_default();
-            if !name.ends_with(".md") {
-                continue;
-            }
-            let mtime = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            let title = {
-                let t = page_title(&path);
-                if t.is_empty() {
-                    path.file_stem()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default()
-                } else {
-                    t
-                }
-            };
-            pages.push(json!({
+    let mut pages = Vec::new();
+    let mut folders = Vec::new();
+    walk_notes(&store.notes_dir, true, &mut |path, metadata| {
+        if metadata.is_dir() {
+            folders.push(json!({
                 "path": path.to_string_lossy(),
-                "title": title,
-                "mtime": mtime,
-                // 侧栏每行显示用；太多会挤掉标题，取前 3 个
-                "tags": crate::search::tags_of(&fs::read_to_string(&path).unwrap_or_default())
-                    .into_iter()
-                    .take(3)
-                    .collect::<Vec<String>>()
+                "parent": path.parent(),
+                "name": path.file_name().unwrap_or_default().to_string_lossy()
             }));
+            return;
+        }
+        let title = page_title(path);
+        let date_ms = |date: std::io::Result<SystemTime>| {
+            date.ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64).unwrap_or(0)
+        };
+        pages.push(json!({
+            "path": path.to_string_lossy(),
+            "folder": path.parent(),
+            "title": if title.is_empty() { path.file_stem().unwrap_or_default().to_string_lossy().into_owned() } else { title },
+            "mtime": date_ms(metadata.modified()),
+            "created": date_ms(metadata.created()),
+            "tags": crate::search::tags_of(&fs::read_to_string(path).unwrap_or_default())
+                .into_iter().take(3).collect::<Vec<String>>()
+        }));
+    });
+    pages.sort_by(|a, b| b["created"].as_u64().cmp(&a["created"].as_u64())
+        .then_with(|| b["path"].as_str().cmp(&a["path"].as_str())));
+    folders.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    json!({ "pages": pages, "folders": folders, "root": store.notes_dir,
+        "current": state.get("file").cloned().unwrap_or(Value::Null) })
+}
+
+fn walk_notes(dir: &Path, root: bool, visit: &mut impl FnMut(&PathBuf, &fs::Metadata)) {
+    let Ok(entries) = fs::read_dir(dir) else { return; };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else { continue; };
+        if is_link(&metadata) {
+            continue;
+        }
+        if metadata.is_dir() && !(root && entry.file_name().eq_ignore_ascii_case("assets")) {
+            visit(&path, &metadata);
+            walk_notes(&path, false, visit);
+        } else if metadata.is_file() && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("md")) {
+            visit(&path, &metadata);
         }
     }
-    pages.sort_by(|a, b| {
-        let am = a.get("mtime").and_then(|v| v.as_u64()).unwrap_or(0);
-        let bm = b.get("mtime").and_then(|v| v.as_u64()).unwrap_or(0);
-        bm.cmp(&am)
-    });
-    json!({
-        "pages": pages,
-        "current": state.get("file").cloned().unwrap_or(Value::Null)
-    })
 }
 
 pub fn read_page(path: &Path) -> String {
@@ -196,8 +223,7 @@ pub fn write_current_page(
             .map(|s| s.to_string());
         if let Some(file) = file {
             let is_loaded = loaded_file.as_deref() == Some(file.as_str());
-            if is_loaded && Path::new(&file).exists() {
-                trash_file(Path::new(&file));
+            if is_loaded && safe_page_path(store, &file).is_some_and(|path| trash_file(&path)) {
                 set_key(&mut state, "file", Value::Null);
                 set_key(&mut state, "caret", json!(0));
                 store.save_state(&state);
@@ -207,14 +233,15 @@ pub fn write_current_page(
     }
 
     store.ensure_notes_dir();
-    let file = match state.get("file").and_then(|v| v.as_str()) {
-        Some(f) if !f.is_empty() => PathBuf::from(f),
-        _ => new_file_path(store),
+    let file = match state.get("file").and_then(Value::as_str) {
+        Some(file) if safe_page_path(store, file).is_some() => PathBuf::from(file),
+        _ => {
+            let folder = state.get("draftFolder").and_then(Value::as_str)
+                .and_then(|path| safe_folder_path(store, path));
+            new_file_path(folder.as_deref().unwrap_or(&store.notes_dir))
+        }
     };
-    if let Some(dir) = file.parent() {
-        let _ = fs::create_dir_all(dir);
-    }
-    if fs::write(&file, text).is_err() {
+    if fs::read(&file).ok().as_deref() != Some(text.as_bytes()) && fs::write(&file, text).is_err() {
         return None;
     }
     let key = file.to_string_lossy().to_string();
@@ -230,38 +257,19 @@ pub fn write_current_page(
     Some(file)
 }
 
-/// 遍历根目录下所有 .md
+/// 遍历文件树中的所有 Markdown 笔记。
 pub fn each_note<F: FnMut(&PathBuf, &str, u64)>(store: &Store, mut f: F) {
     store.ensure_notes_dir();
-    let entries = match fs::read_dir(&store.notes_dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
+    walk_notes(&store.notes_dir, true, &mut |path, metadata| {
+        if metadata.is_file() {
+            if let Ok(text) = fs::read_to_string(path) {
+                let mtime = metadata.modified().ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64).unwrap_or_else(now_ms);
+                f(path, &text, mtime);
+            }
         }
-        let name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        if !name.ends_with(".md") {
-            continue;
-        }
-        let text = match fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
-        let mtime = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(now_ms());
-        f(&path, &text, mtime);
-    }
+    });
 }
 
 /// 图片落盘：assets/年-月-日_时-分-秒.png

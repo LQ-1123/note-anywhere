@@ -1,4 +1,4 @@
-// 配置与状态持久化：对应 Electron 版的 config.json / state.json / reviews.json。
+// 配置与状态持久化：对应 Electron 版的 config.json / state.json。
 // 另外负责首次运行时从 Electron 版导入设置，避免迁移后笔记目录被重置。
 
 use serde_json::{json, Map, Value};
@@ -19,8 +19,6 @@ pub fn default_settings() -> Map<String, Value> {
         "lineNumbers": true,
         "indentDots": true,
         "alwaysOnTop": true,
-        "reviewMode": "daily",
-        "reviewMinDays": 7
     })
     .as_object()
     .cloned()
@@ -98,7 +96,7 @@ impl Store {
         let mut settings = default_settings();
         if let Some(obj) = source.as_object() {
             for (k, v) in obj {
-                if k != "notesDir" {
+                if settings.contains_key(k) {
                     settings.insert(k.clone(), v.clone());
                 }
             }
@@ -130,9 +128,6 @@ impl Store {
     pub fn state_path(&self) -> PathBuf {
         self.data_dir.join("state.json")
     }
-    pub fn reviews_path(&self) -> PathBuf {
-        self.data_dir.join("reviews.json")
-    }
 
     pub fn save_config(&self) {
         let mut obj = self.settings.clone();
@@ -144,21 +139,11 @@ impl Store {
     }
 
     pub fn load_state(&self) -> Value {
-        read_json(&self.state_path())
+        let state = read_json(&self.state_path());
+        if state.is_object() { state } else { json!({}) }
     }
     pub fn save_state(&self, value: &Value) {
         write_json(&self.state_path(), value);
-    }
-    pub fn load_reviews(&self) -> Value {
-        let v = read_json(&self.reviews_path());
-        if v.is_object() {
-            v
-        } else {
-            json!({ "notes": {}, "lastShown": "" })
-        }
-    }
-    pub fn save_reviews(&self, value: &Value) {
-        write_json(&self.reviews_path(), value);
     }
 
     pub fn ensure_notes_dir(&self) {
@@ -171,8 +156,5 @@ impl Store {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string()
-    }
-    pub fn setting_i64(&self, key: &str, fallback: i64) -> i64 {
-        self.settings.get(key).and_then(|v| v.as_i64()).unwrap_or(fallback)
     }
 }

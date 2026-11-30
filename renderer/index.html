@@ -13,7 +13,14 @@
     <aside id="side">
       <div id="side-head">
         <span id="side-title">文档</span>
-        <button id="new-btn" title="新建一页（Alt+N）">＋</button>
+        <div class="side-actions">
+          <button id="folder-btn" type="button" title="新建文件夹" aria-label="新建文件夹">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" aria-hidden="true">
+              <path d="M2 5V3.5h5l1.3 1.3H14v7.7H2V5Z M6 8.8h4 M8 6.8v4"/>
+            </svg>
+          </button>
+          <button id="new-btn" title="新建一页（Alt+N）" aria-label="新建一页">＋</button>
+        </div>
       </div>
       <div id="page-list"></div>
       <div id="side-foot">
@@ -33,27 +40,9 @@
       </div>
     </header>
 
-    <!-- 每日回顾：呼出时顶部浮一条旧笔记，可直接往下写不受影响 -->
-    <div id="review" hidden>
-      <div id="review-head">
-        <span id="review-icon" aria-hidden="true">
-          <svg viewBox="0 0 16 16" width="11" height="11" focusable="false">
-            <circle cx="8" cy="8" r="6.1" fill="none" stroke="currentColor" stroke-width="1.4" />
-            <path d="M8 4.6V8l2.3 1.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-        </span>
-        <span id="review-label"></span>
-        <span id="review-date"></span>
-        <span id="review-actions">
-          <button id="review-open" class="review-btn">打开原页</button>
-          <button id="review-next" class="review-btn">换一条</button>
-          <button id="review-close" class="review-btn" title="收起">✕</button>
-        </span>
-      </div>
-      <div id="review-text"></div>
-    </div>
-
-    <div id="editor"></div>
+    <main id="document-panes">
+      <div id="editor" aria-label="笔记编辑器"></div>
+    </main>
 
     <!-- 正文下方的标签栏：只显示当前这篇的 #标签，点一下即按该标签搜索；无标签时整条隐藏 -->
     <div id="tag-bar" hidden>
@@ -66,6 +55,18 @@
       <span id="saved-at"></span>
     </footer>
   </div>
+
+  <dialog id="folder-dialog" aria-labelledby="folder-label">
+    <form>
+      <label id="folder-label" for="folder-name">新建文件夹</label>
+      <input id="folder-name" type="text" placeholder="文件夹名称" autocomplete="off" required />
+      <div id="folder-error" role="alert"></div>
+      <div class="folder-dialog-actions">
+        <button id="folder-cancel" type="button">取消</button>
+        <button type="submit">创建</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- 设置面板 -->
   <div id="settings-mask" hidden>
@@ -92,24 +93,6 @@
           <div class="set-row">
             <span class="set-label">开机自启</span>
             <label class="switch"><input type="checkbox" id="set-autostart" /><span></span></label>
-          </div>
-          <div class="set-row">
-            <span class="set-label">每日回顾</span>
-            <div class="seg" id="set-reviewmode">
-              <button data-v="off">关闭</button>
-              <button data-v="daily">每天第一次</button>
-              <button data-v="always">每次呼出</button>
-            </div>
-          </div>
-          <div class="set-row">
-            <span class="set-label">回顾门槛</span>
-            <div class="seg compact" id="set-reviewdays">
-              <button data-v="1">1 天</button>
-              <button data-v="3">3 天</button>
-              <button data-v="7">7 天</button>
-              <button data-v="14">14 天</button>
-              <button data-v="30">30 天</button>
-            </div>
           </div>
           <div class="set-row col">
             <span class="set-label">笔记保存目录</span>

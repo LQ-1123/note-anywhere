@@ -4,7 +4,6 @@
 
 mod commands;
 mod notes;
-mod review;
 mod search;
 mod state;
 mod store;
@@ -38,10 +37,11 @@ fn main() {
             commands::get_settings,
             commands::set_setting,
             commands::list_pages,
+            commands::create_folder,
+            commands::move_page,
+            commands::read_split_page,
             commands::search_notes,
             commands::list_tags,
-            commands::review_note,
-            commands::review_dismiss,
             commands::save_page,
             commands::open_page,
             commands::open_page_at,

@@ -18,7 +18,6 @@ renderer/src/app.js  ──window.bridge──┬── preload.js      （Elect
 | `state.rs` | 模块级变量 | `loaded_file`（数据安全关键，见下）、pageReady、quitting |
 | `notes.rs` | `listPages`/`writeCurrentPage`/`pageTitle` | 笔记读写、列表、标题、回收站删除、图片落盘 |
 | `search.rs` | `search-notes`/`list-tags` | 全文搜索与 `#标签` 扫描 |
-| `review.rs` | `pickReviewNote`/`maybeAutoReview` | 每日回顾的挑选与分档 |
 | `window.rs` | `showWindow`/`hideWindow`/托盘/主题 | 窗口显隐、托盘菜单、全局热键、主题推送 |
 | `commands.rs` | `preload.js` 暴露的命令面 | 19 个 `#[tauri::command]` |
 

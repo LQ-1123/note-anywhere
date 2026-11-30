@@ -21,6 +21,7 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "visible": false,
+        "dragDropEnabled": false,
         "center": true
       }
     ],

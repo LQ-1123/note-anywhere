@@ -572,46 +572,6 @@ app.whenReady().then(async () => {
       const untagged = rows.find((r) => r.path === '2026-10-01_10-00-00.md' && r.tag === null);
       assert.equal(untagged, undefined, 'unexpected untagged marker');
     });
-    // ---------- 每日回顾 ----------
-    await check('daily review surfaces an old note, falls back a tier, and typing dismisses it', async () => {
-      const notesDir = path.join(app.getPath('userData'), 'notes');
-      const pad = (n) => String(n).padStart(2, '0');
-      const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-      const y1 = new Date();
-      y1.setFullYear(y1.getFullYear() - 1); // 一年前的今天 → 第一档
-      const y2 = new Date();
-      y2.setDate(y2.getDate() - 40); // 40 天前 → 兜底档
-      const today = new Date();
-      fs.mkdirSync(notesDir, { recursive: true });
-      fs.writeFileSync(path.join(notesDir, `${ymd(y1)}_09-00-00.md`), '# 并发写的风险\n\n我觉得这个方案的风险在于**并发写**。', 'utf8');
-      fs.writeFileSync(path.join(notesDir, `${ymd(y2)}_09-00-00.md`), '# 另一次记录\n\n今天试了下别的。', 'utf8');
-      fs.writeFileSync(path.join(notesDir, `${ymd(today)}_08-00-00.md`), '# 刚刚写的\n\n不该被回顾。', 'utf8');
-
-      // 收起再呼出 → 主进程按设置推一条回顾
-      await read('window.bridge.hide()');
-      for (let i = 0; i < 40 && win.isVisible(); i++) await delay(40);
-      win.show();
-      win.focus();
-      await until('document.getElementById("review").hidden === false', 'review banner did not appear', 4000);
-      assert.equal(await read('document.getElementById("review-label").textContent'), '1 年前的今天', 'wrong tier picked');
-      assert.ok((await read('document.getElementById("review-text").textContent')).includes('并发写'), 'wrong review note body');
-      assert.ok((await read('document.getElementById("review-date").textContent')).includes(ymd(y1)), 'review source date missing');
-      assert.ok(!(await read('document.getElementById("review-text").textContent')).includes('**'), 'review excerpt kept markdown marks');
-
-      // 换一条：第一档被 exclude 后必须落到下一档，而不是直接收起
-      await mouse('#review-next');
-      await until('document.getElementById("review-text").textContent.includes("别的")', 'next review did not fall back to a lower tier', 4000);
-      assert.equal(await read('document.getElementById("review").hidden'), false, 'banner closed after 换一条');
-
-      // 开始打字 → 自动收起
-      await mouse('.cm-content');
-      await type('a');
-      await until('document.getElementById("review").hidden === true', 'typing did not dismiss the review', 3000);
-
-      // 今天写的笔记永远不进回顾池
-      const picked = await read('(async () => { const r = await window.bridge.reviewNote([]); return r.note ? r.note.file : ""; })()');
-      assert.ok(!String(picked).includes(ymd(today)), 'today note was picked for review: ' + picked);
-    });
     // ---------- 数据安全：空编辑器绝不能删掉「没载入过」的笔记 ----------
     // 真实事故：应用开机自启常驻托盘，退出时 before-quit 会 flushEditor()，
     // 此时若书写卡这次没被呼出过，编辑器就是空的、而 state.json 仍指向上一篇笔记，
@@ -636,42 +596,6 @@ app.whenReady().then(async () => {
       await read('window.bridge.save("", 0)');
       await delay(900);
       assert.ok(!fs.existsSync(victim), 'a loaded-then-emptied note should still be cleaned up');
-    });
-    await check('review threshold is configurable from settings', async () => {
-      const notesDir = path.join(app.getPath('userData'), 'notes');
-      const pad = (n) => String(n).padStart(2, '0');
-      const ymd = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-      const d3 = new Date();
-      d3.setDate(d3.getDate() - 3);
-      const recent = path.join(notesDir, `${ymd(d3)}_07-00-00.md`);
-      fs.writeFileSync(recent, '# 三天前的笔记\n\n只过了三天。', 'utf8');
-
-      // 把其它笔记全部 exclude，结果就只可能来自「三天前」这一篇
-      const others = fs
-        .readdirSync(notesDir)
-        .filter((f) => f.toLowerCase().endsWith('.md'))
-        .map((f) => path.join(notesDir, f))
-        .filter((f) => f !== recent);
-      const ask = () =>
-        read(`(async () => { const r = await window.bridge.reviewNote(${JSON.stringify(others)}); return r.note ? r.note.file : null; })()`);
-
-      await read('window.bridge.setSetting("reviewMinDays", 7)');
-      await delay(250);
-      assert.equal(await ask(), null, 'a 3-day-old note must not pass the 7-day threshold');
-
-      const res = await read('window.bridge.setSetting("reviewMinDays", 1)');
-      assert.equal(res && res.ok, true, 'setting reviewMinDays=1 was rejected: ' + JSON.stringify(res));
-      await delay(250);
-      assert.equal(
-        path.basename(String(await ask())),
-        path.basename(recent),
-        'threshold 1 day did not admit a 3-day-old note'
-      );
-
-      const bad = await read('window.bridge.setSetting("reviewMinDays", 999)');
-      assert.equal(bad && bad.ok, false, 'an out-of-range threshold was accepted');
-
-      await read('window.bridge.setSetting("reviewMinDays", 7)'); // 复位
     });
     console.log('TABLE-OK');
     try { if (originalClipboard) require('electron').clipboard.writeText(originalClipboard); else require('electron').clipboard.clear(); } catch {}
